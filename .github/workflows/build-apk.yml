@@ -1,0 +1,32 @@
+name: Build APK from zip
+on:
+  workflow_dispatch:
+  push:
+    paths: ['*.zip', '.github/workflows/build-apk.yml']
+concurrency:
+  group: apk
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip
+        shell: bash
+        run: for z in VUTroid-part*.zip; do 7z x -y "$z" -osrc; done
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: dotnet workload install maui-android
+        working-directory: src
+      - run: dotnet publish OpenUtauMobile/OpenUtauMobile.csproj -c Release -f net9.0-android -o ../out
+        working-directory: src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VUTroid-APK
+          path: out/*-Signed.apk
+          if-no-files-found: error

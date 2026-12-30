@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'VUTroid-merged-fixed.zip'
+      - 'VUTroid.tar.xz'
       - '.github/workflows/build-apk.yml'
 
 permissions:
@@ -18,7 +18,9 @@ concurrency:
 jobs:
   apk:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
 
     steps:
       - name: Checkout
@@ -67,48 +69,53 @@ jobs:
           }
 
           try {
-            $archive = Join-Path $workspace 'VUTroid-merged-fixed.zip'
+            $archive = Join-Path $workspace 'VUTroid.tar.xz'
             $srcDir = Join-Path $workspace 'src'
             if (-not (Test-Path -LiteralPath $archive)) {
-              throw "Missing archive: VUTroid-merged-fixed.zip. Upload this ZIP to the repository root."
+              throw 'Missing archive: VUTroid.tar.xz. Upload this file to the repository root.'
             }
 
             if (Test-Path -LiteralPath $srcDir) {
               Remove-Item -LiteralPath $srcDir -Recurse -Force
             }
-            New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
-            "`n===== Extract source ZIP =====" | Tee-Object -FilePath $logFile -Append
-            Expand-Archive -LiteralPath $archive -DestinationPath $srcDir -Force
+            Invoke-LoggedCommand -Title 'Extract source archive' -Executable 'python' -Arguments @('-c', 'import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2])', $archive, $srcDir)
+            Invoke-LoggedCommand -Title 'Restore large files' -Executable 'python' -Arguments @((Join-Path $srcDir '_build/prepare.py'), $srcDir)
 
             $project = Join-Path $srcDir 'OpenUtauMobile/OpenUtauMobile.csproj'
             if (-not (Test-Path -LiteralPath $project)) {
-              throw 'Project file not found after extraction: src/OpenUtauMobile/OpenUtauMobile.csproj. Check that the merged ZIP keeps the original source folder layout.'
+              throw 'Project file not found after extraction: src/OpenUtauMobile/OpenUtauMobile.csproj.'
             }
-            "Source extracted. Project: $project" | Tee-Object -FilePath $logFile -Append
 
-            Invoke-LoggedCommand -Title 'dotnet --info' -Executable 'dotnet' -Arguments @('--info')
-            Invoke-LoggedCommand -Title 'java -version' -Executable 'java' -Arguments @('-version')
-            Invoke-LoggedCommand -Title 'Install MAUI Android workload' -Executable 'dotnet' -Arguments @('workload', 'install', 'maui-android')
+            # Run inside src so that global.json picks the .NET 9 SDK for every command
             Push-Location $srcDir
             try {
-              Invoke-LoggedCommand -Title 'Publish Android APK' -Executable 'dotnet' -Arguments @('publish', 'OpenUtauMobile/OpenUtauMobile.csproj', '-c', 'Release', '-f', 'net9.0-android', '-o', '../out')
+              Invoke-LoggedCommand -Title 'dotnet --info' -Executable 'dotnet' -Arguments @('--info')
+              Invoke-LoggedCommand -Title 'java -version' -Executable 'java' -Arguments @('-version')
+              Invoke-LoggedCommand -Title 'Install MAUI Android workload' -Executable 'dotnet' -Arguments @('workload', 'install', 'maui-android')
+              Invoke-LoggedCommand -Title 'Publish Android APK' -Executable 'dotnet' -Arguments @('publish', 'OpenUtauMobile/OpenUtauMobile.csproj', '-c', 'Release', '-f', 'net9.0-android', '-o', '../out', "-p:JavaSdkDirectory=$env:JAVA_HOME", '-p:AcceptAndroidSDKLicenses=true')
             }
             finally {
               Pop-Location
             }
 
-            $apkDir = Join-Path $workspace 'out'
-            $apks = @(Get-ChildItem -LiteralPath $apkDir -Filter '*.apk' -File -ErrorAction SilentlyContinue)
+            # Collect only signed (installable) APKs
+            $apkDir = Join-Path $workspace 'apk'
+            New-Item -ItemType Directory -Path $apkDir -Force | Out-Null
+            $searchDirs = @((Join-Path $workspace 'out'), (Join-Path $srcDir 'OpenUtauMobile/bin/Release'))
+            $apks = @(Get-ChildItem -Path $searchDirs -Filter '*-Signed.apk' -File -Recurse -ErrorAction SilentlyContinue | Sort-Object Name -Unique)
             if ($apks.Count -eq 0) {
-              throw 'dotnet publish finished but no .apk file was found in out/. Check the publish output in build-logs/build.log.'
+              throw 'dotnet publish finished but no signed .apk file was found. Check build-logs/build.log.'
             }
             "`nAPK output(s):" | Tee-Object -FilePath $logFile -Append
-            $apks | ForEach-Object { "$($_.FullName) ($($_.Length) bytes)" | Tee-Object -FilePath $logFile -Append }
+            foreach ($apk in $apks) {
+              Copy-Item -LiteralPath $apk.FullName -Destination $apkDir -Force
+              "$($apk.Name) ($($apk.Length) bytes)" | Tee-Object -FilePath $logFile -Append
+            }
           }
           catch {
-            $message = ($_ | Out-String).Trim()
-            "`n===== BUILD FAILED =====`n$message" | Tee-Object -FilePath $logFile -Append
-            Write-Error $message
+            # Keep the message on the same line so that the error summary always shows it
+            "`n===== BUILD FAILED =====`nBUILD FAILED: $($_.Exception.Message)" | Tee-Object -FilePath $logFile -Append
+            ($_ | Out-String).Trim() | Tee-Object -FilePath $logFile -Append
             exit 1
           }
 
@@ -134,50 +141,65 @@ jobs:
           $logText = Get-Content -LiteralPath $logFile -Raw -ErrorAction SilentlyContinue
           $diagnosis = @()
           if ($env:CHECKOUT_RESULT -ne 'success') {
-            $diagnosis += 'Checkout failed. Cause: GitHub could not prepare the repository. Fix: inspect the Checkout step for repository, permission, or network errors.'
+            $diagnosis += 'Checkout failed. Fix: inspect the Checkout step for repository, permission, or network errors.'
           }
           if ($env:DOTNET_RESULT -ne 'success') {
-            $diagnosis += 'Setting up .NET failed. Cause: the .NET 9 SDK could not be installed or initialized. Fix: inspect the Setup .NET 9 step and verify the runner can reach the .NET distribution servers.'
+            $diagnosis += 'Setting up .NET failed. Fix: inspect the Setup .NET 9 step and verify the runner can reach the .NET distribution servers.'
           }
           if ($env:JAVA_RESULT -ne 'success') {
-            $diagnosis += 'Setting up Java failed. Cause: Temurin JDK 17 could not be installed or initialized. Fix: inspect the Setup Java 17 step.'
+            $diagnosis += 'Setting up Java failed. Fix: inspect the Setup Java 17 step.'
           }
 
-          if ($logText -match '(?is)(?:CS0103|The name .Ustx. does not exist).*?(?:EditPage\.AiTune\.cs)?') {
-            $diagnosis += "C# CS0103 for Ustx: the compiler cannot resolve Ustx in EditPage.AiTune.cs. The Ustx class is in OpenUtau.Core.Format. Fix: add 'using OpenUtau.Core.Format;' (already applied in this package) or fully qualify it as OpenUtau.Core.Format.Ustx."
-          }
-          elseif ($logText -match '(?i)error CS0103') {
-            $diagnosis += 'C# CS0103: a referenced name is not declared in the current scope. Fix: check spelling and scope, then add the correct using directive or fully qualify the symbol. The exact missing name is shown in the copyable diagnostics below.'
-          }
-          if ($logText -match '(?i)error CS0246') {
-            $diagnosis += 'C# CS0246: a type or namespace could not be found. Fix: verify its namespace/import, project reference, and required package.'
-          }
-          if ($logText -match '(?i)NETSDK1147|workload.*(required|missing)|maui-android.*(not installed|missing)') {
-            $diagnosis += 'A .NET MAUI Android workload is missing. Fix: install it with dotnet workload install maui-android, then rerun the build.'
-          }
-          if ($logText -match '(?i)Java.*(not found|could not be found)|JAVA_HOME') {
-            $diagnosis += 'Java/JDK setup problem. Fix: use JDK 17 and verify JAVA_HOME; this workflow sets Temurin 17.'
-          }
-          if ($logText -match '(?i)Could not resolve|Unable to load the service index|NU1301|NU1101') {
-            $diagnosis += 'NuGet dependency restore failed. Cause: a package source or dependency could not be reached/resolved. Fix: inspect the package ID and source URL in the log, then retry or correct the configured feed/network access.'
-          }
-          if ($logText -match '(?i)Android resource linking failed|AAPT: error|XA.*error|Duplicate class') {
-            $diagnosis += 'Android packaging/resource error. Fix: use the first AAPT/XA/duplicate-class error in the log to identify the conflicting resource or dependency; later errors may be consequences.'
-          }
-          if ($diagnosis.Count -eq 0 -and $env:BUILD_RESULT -ne 'success') {
-            $diagnosis += 'No known error signature matched automatically. The exact first error in the copyable diagnostics below is the authoritative cause; use the full build.log artifact for surrounding context. Do not treat warnings as the cause unless the build log marks them as errors.'
-          }
           if ($env:BUILD_RESULT -eq 'success') {
             $diagnosis += 'Build step completed successfully. Download the VUTroid-APK artifact for the generated APK.'
           }
+          else {
+            if ($logText -match 'Missing archive') {
+              $diagnosis += 'Thiếu file VUTroid.tar.xz ở thư mục gốc của repo. Upload đúng tên file, không giải nén.'
+            }
+            if ($logText -match 'could not download NotoSansCJKsc') {
+              $diagnosis += 'Không tải được font CJK. Chạy lại workflow; nếu vẫn lỗi thì kiểm tra các dòng download failed trong log.'
+            }
+            if ($logText -match 'checksum mismatch') {
+              $diagnosis += 'File VUTroid.tar.xz bị hỏng hoặc đã bị sửa. Upload lại file.'
+            }
+            if ($logText -match 'NU1605') {
+              $diagnosis += 'NU1605: hai gói NuGet lệch phiên bản. Nâng gói bị hạ cấp lên đúng phiên bản ghi trong dòng lỗi.'
+            }
+            if ($logText -match '(?i)error CS0103.*Ustx') {
+              $diagnosis += 'C# CS0103 for Ustx: add using OpenUtau.Core.Format; to the file named in the error.'
+            }
+            elseif ($logText -match '(?i)error CS0103') {
+              $diagnosis += 'C# CS0103: a referenced name is not declared in the current scope. Fix: check spelling, using directives, or fully qualify the symbol.'
+            }
+            if ($logText -match '(?i)error CS0246') {
+              $diagnosis += 'C# CS0246: a type or namespace could not be found. Fix: verify its namespace/import, project reference, and required package.'
+            }
+            if ($logText -match '(?i)NETSDK1147') {
+              $diagnosis += 'A .NET MAUI Android workload is missing. Fix: check the Install MAUI Android workload section of the log.'
+            }
+            if ($logText -match '(?i)error XA5300') {
+              $diagnosis += 'Android SDK or Java SDK was not found. Fix: check the path named in the XA5300 line.'
+            }
+            if ($logText -match '(?i)Unable to load the service index|error NU1301|error NU1101') {
+              $diagnosis += 'NuGet restore failed. Fix: inspect the package ID and source URL in the log, then retry.'
+            }
+            if ($logText -match '(?i)Android resource linking failed|AAPT: error|error XA\d+|Duplicate class') {
+              $diagnosis += 'Android packaging/resource error. Fix: use the first AAPT/XA/duplicate-class error in the log; later errors may be consequences.'
+            }
+            if ($diagnosis.Count -eq 0) {
+              $diagnosis += 'No known error signature matched. The first error in the diagnostics below is the authoritative cause; see build.log for context.'
+            }
+          }
 
           $lines = @(Get-Content -LiteralPath $logFile -ErrorAction SilentlyContinue)
-          $errorLines = @($lines | Select-String -Pattern '(?i)\berror\s+[A-Z]{2,}\d{3,}:|\b(error|failed|exception)\b|BUILD FAILED|Exit code: [1-9]' | ForEach-Object { $_.Line })
-          if ($errorLines.Count -eq 0) {
-            $copyLines = @($lines | Select-Object -Last 100)
+          # Real compiler/MSBuild errors first, without duplicates
+          $errorLines = @($lines | Select-String -Pattern '(?i)\berror\s+[A-Z]{2,}\d{3,}\s*:|BUILD FAILED:|^ERROR:' | ForEach-Object { $_.Line } | Select-Object -Unique)
+          if ($env:BUILD_RESULT -ne 'success' -and $errorLines.Count -gt 0) {
+            $copyLines = @($errorLines | Select-Object -First 60)
           }
           else {
-            $copyLines = @($errorLines | Select-Object -Last 150)
+            $copyLines = @($lines | Select-Object -Last 100)
           }
           if ($copyLines.Count -eq 0) { $copyLines = @('No build output was captured. Check the setup/action logs in GitHub Actions.') }
           $copyFile = Join-Path $logDir 'copyable-errors.txt'
@@ -196,15 +218,11 @@ jobs:
           foreach ($item in $diagnosis) { $summary += "- $item" }
           $summary += ''
           $summary += '### Copyable error log'
-          $summary += 'The block below contains the detected error lines. The full build.log is attached in the VUTroid-build-logs artifact.'
+          $summary += 'The full build.log is attached in the VUTroid-build-logs artifact.'
           $summary += ''
           $summary += '```text'
           $summary += $copyLines
           $summary += '```'
-          $summary += ''
-          $summary += '### Full log files'
-          $summary += '- `build.log`: full console output from extraction, workload installation, and dotnet publish.'
-          $summary += '- `copyable-errors.txt`: short error excerpt for copying and sharing.'
           $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
 
       - name: Upload full build logs (success or failure)
@@ -221,6 +239,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: VUTroid-APK
-          path: out/*.apk
+          path: apk/*.apk
           if-no-files-found: error
           retention-days: 14
